@@ -19,6 +19,7 @@ from .domain import (
     responsibility_payload,
 )
 from .placement import PlacementService
+from .settlement import SettlementService
 
 ROLE_OWNER = "owner"
 ROLE_MANAGER = "manager"
@@ -34,9 +35,10 @@ class ApiError(Exception):
 
 
 class _Ctx:
-    def __init__(self, service, placement, body, role, actor, org, query):
+    def __init__(self, service, placement, settlement, body, role, actor, org, query):
         self.service = service
         self.placement = placement
+        self.settlement = settlement
         self.body = body or {}
         self.role = role
         self.actor = actor
@@ -49,6 +51,20 @@ class _Ctx:
             raise ApiError(400, "bad_request", f"missing body fields: {', '.join(missing)}")
         return [self.body[k] for k in keys]
 
+    def pick(self, *keys, default=None):
+        """按候选字段名取第一个出现的键（兼容同义命名）。"""
+        for k in keys:
+            if k in self.body:
+                return self.body[k]
+        return default
+
+    def require_any(self, *keys):
+        for k in keys:
+            if k in self.body:
+                return self.body[k]
+        raise ApiError(400, "bad_request",
+                       f"missing body field: one of {', '.join(keys)}")
+
 
 def _pattern(path: str) -> "re.Pattern":
     return re.compile("^" + re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", path) + "$")
@@ -56,9 +72,17 @@ def _pattern(path: str) -> "re.Pattern":
 
 class Api:
     def __init__(self, service: ExportService = None,
-                 placement_service: PlacementService = None):
+                 placement_service: PlacementService = None,
+                 settlement_service: SettlementService = None):
         self.service = service or ExportService()
         self.placement = placement_service or PlacementService()
+        if settlement_service is None:
+            # 默认与安置状态共用同一持久化目录；PlacementService 默认纯内存
+            # （data_dir=None）时结算同样纯内存，互不影响既有测试。
+            settlement_service = SettlementService(
+                placement=self.placement,
+                data_dir=getattr(self.placement, "data_dir", None))
+        self.settlement = settlement_service
         self._routes: list = []
         self._register_routes()
 
@@ -73,6 +97,7 @@ class Api:
             ctx = _Ctx(
                 service=self.service,
                 placement=self.placement,
+                settlement=self.settlement,
                 body=body,
                 role=headers.get("x-actor-role"),
                 actor=headers.get("x-actor-id", ""),
@@ -148,6 +173,55 @@ class Api:
                        {ROLE_OWNER, ROLE_MANAGER, ROLE_RECIPIENT}, self._list_swaps)
         self._register("GET", "/swaps/{swap_id}",
                        {ROLE_OWNER, ROLE_MANAGER, ROLE_RECIPIENT}, self._get_swap)
+
+        # ============================================================
+        # 报销结算：经理（兼财务）登记服务/资助款、核准核减、开批、
+        # 银行回执与退款登记；机构（recipient + X-Org-Id）提交并查看
+        # 归属本机构的请款与付款/追缴明细。
+        # ============================================================
+        # 经理登记已完成服务（登记时核对当前安置机构）
+        self._register("POST", "/services", {ROLE_MANAGER}, self._register_service)
+        self._register("GET", "/services",
+                       {ROLE_MANAGER, ROLE_RECIPIENT}, self._list_services)
+        self._register("GET", "/services/{service_id}",
+                       {ROLE_MANAGER, ROLE_RECIPIENT}, self._get_service)
+        # 机构提交请款（每服务一次）
+        self._register("POST", "/claims", {ROLE_RECIPIENT}, self._submit_claim)
+        # 经理核准 / 核减
+        self._register("POST", "/claims/{claim_id}/approve",
+                       {ROLE_MANAGER}, self._approve_claim)
+        self._register("POST", "/claims/{claim_id}/reduce",
+                       {ROLE_MANAGER}, self._reduce_claim)
+        # 请款查询：经理全量；机构仅本机构
+        self._register("GET", "/claims",
+                       {ROLE_MANAGER, ROLE_RECIPIENT}, self._list_claims)
+        self._register("GET", "/claims/{claim_id}",
+                       {ROLE_MANAGER, ROLE_RECIPIENT}, self._get_claim)
+        # 资助款（财务视角）
+        self._register("POST", "/funds", {ROLE_MANAGER}, self._register_fund)
+        self._register("GET", "/funds", {ROLE_MANAGER}, self._list_funds)
+        self._register("GET", "/funds/{fund_id}", {ROLE_MANAGER}, self._get_fund)
+        # 付款批次
+        self._register("POST", "/batches", {ROLE_MANAGER}, self._create_batch)
+        self._register("GET", "/batches", {ROLE_MANAGER}, self._list_batches)
+        self._register("GET", "/batches/{batch_id}", {ROLE_MANAGER}, self._get_batch)
+        # 银行回执（HTTP 模拟银行）：按付款明细确认整笔已付/失败
+        self._register("POST", "/payments/{payment_id}/receipts",
+                       {ROLE_MANAGER}, self._confirm_receipt)
+        # 兼容"银行回调"式入口：body 内带 payment_id
+        self._register("POST", "/bank-receipts",
+                       {ROLE_MANAGER}, self._bank_receipt)
+        # 退款（追缴到账）登记：按原付款明细分次
+        self._register("POST", "/payments/{payment_id}/refunds",
+                       {ROLE_MANAGER}, self._register_refund)
+        # 付款明细查询
+        self._register("GET", "/payments",
+                       {ROLE_MANAGER, ROLE_RECIPIENT}, self._list_payments)
+        self._register("GET", "/payments/{payment_id}",
+                       {ROLE_MANAGER, ROLE_RECIPIENT}, self._get_payment)
+        # 财务总览
+        self._register("GET", "/settlement/overview",
+                       {ROLE_MANAGER}, self._settlement_overview)
 
     # --------------------------------------------------------- 工具
     @staticmethod
@@ -332,3 +406,165 @@ class Api:
             self._require_org(ctx)
             return 200, ctx.placement.get_swap_for_org(swap_id, ctx.org)
         return 200, ctx.placement.get_swap(swap_id)
+
+    # ============================================================
+    # 报销结算
+    # ============================================================
+    # --------------------------------------------------------- 服务登记
+    @staticmethod
+    def _register_service(ctx):
+        service_id, case_id, org_id = ctx.require("service_id", "case_id", "org_id")
+        rec = ctx.settlement.register_service(
+            service_id, case_id, org_id, actor=ctx.actor)
+        return 201, rec
+
+    def _list_services(self, ctx):
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            org_id = ctx.org
+        else:
+            org_id = ctx.query.get("org_id")
+        return 200, {"services": ctx.settlement.list_services(org_id=org_id)}
+
+    def _get_service(self, ctx, service_id):
+        payload = ctx.settlement.get_service(service_id)
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            if payload["org_id"] != ctx.org:
+                raise Forbidden("wrong_org",
+                                "service belongs to another organisation")
+        return 200, payload
+
+    # --------------------------------------------------------- 请款
+    def _submit_claim(self, ctx):
+        self._require_org(ctx)
+        claim_id = ctx.require_any("claim_id", "request_id")
+        service_id = ctx.require_any("service_id")
+        amount = ctx.require_any("amount", "requested_amount", "requested",
+                                 "amount_cents")
+        rec = ctx.settlement.submit_claim(
+            claim_id, service_id, amount, org_id=ctx.org, actor=ctx.actor)
+        return 201, rec
+
+    @staticmethod
+    def _approve_claim(ctx, claim_id):
+        approved = ctx.pick("approved_amount", "approved", "amount",
+                            "approved_cents", default=None)
+        payload = ctx.settlement.approve_claim(claim_id, approved,
+                                                actor=ctx.actor)
+        return 200, payload
+
+    @staticmethod
+    def _reduce_claim(ctx, claim_id):
+        target = ctx.require_any("approved_amount", "amount", "new_approved_amount",
+                                 "target_amount", "approved_cents")
+        payload = ctx.settlement.reduce_claim(claim_id, target, actor=ctx.actor)
+        return 200, payload
+
+    def _list_claims(self, ctx):
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            org_id = ctx.org  # 机构只能看归属本机构的请款
+        else:
+            org_id = ctx.query.get("org_id")
+        claims = ctx.settlement.list_claims(
+            org_id=org_id, status=ctx.query.get("status"),
+            service_id=ctx.query.get("service_id"))
+        return 200, {"claims": claims}
+
+    def _get_claim(self, ctx, claim_id):
+        payload = ctx.settlement.get_claim(claim_id)
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            if payload["org_id"] != ctx.org:
+                raise Forbidden("wrong_org",
+                                "claim belongs to another organisation")
+        return 200, payload
+
+    # --------------------------------------------------------- 资助款
+    @staticmethod
+    def _register_fund(ctx):
+        fund_id = ctx.require_any("fund_id", "grant_id")
+        cap = ctx.require_any("cap_amount", "cap", "amount", "cap_cents")
+        allowed = ctx.require_any("allowed_orgs", "orgs", "allowed_org_ids")
+        rec = ctx.settlement.register_fund(
+            fund_id, cap, allowed, actor=ctx.actor)
+        return 201, rec
+
+    @staticmethod
+    def _list_funds(ctx):
+        return 200, {"funds": ctx.settlement.list_funds()}
+
+    @staticmethod
+    def _get_fund(ctx, fund_id):
+        return 200, ctx.settlement.get_fund(fund_id)
+
+    # --------------------------------------------------------- 批次
+    @staticmethod
+    def _create_batch(ctx):
+        batch_id = ctx.require_any("batch_id")
+        claim_ids = ctx.require_any("claim_ids", "claims")
+        payload, replayed = ctx.settlement.create_batch(
+            batch_id, claim_ids, actor=ctx.actor)
+        payload["idempotent_replay"] = replayed
+        return (200 if replayed else 201), payload
+
+    @staticmethod
+    def _list_batches(ctx):
+        return 200, {"batches": ctx.settlement.list_batches()}
+
+    @staticmethod
+    def _get_batch(ctx, batch_id):
+        return 200, ctx.settlement.get_batch(batch_id)
+
+    # --------------------------------------------------------- 银行回执
+    @staticmethod
+    def _confirm_receipt(ctx, payment_id):
+        serial = ctx.require_any("bank_serial", "serial", "transaction_id",
+                                 "bank_ref", "receipt_serial")
+        result = ctx.require_any("result", "outcome", "receipt_result")
+        payload, replayed = ctx.settlement.confirm_receipt(
+            payment_id, serial, result, actor=ctx.actor)
+        payload["idempotent_replay"] = replayed
+        return 200, payload
+
+    def _bank_receipt(self, ctx):
+        """银行回调式入口：``{bank_serial, payment_id, result}``。"""
+        payment_id = ctx.require_any("payment_id", "detail_id")
+        return self._confirm_receipt(ctx, payment_id)
+
+    # --------------------------------------------------------- 退款
+    @staticmethod
+    def _register_refund(ctx, payment_id):
+        serial = ctx.require_any("bank_serial", "serial", "transaction_id",
+                                 "refund_serial")
+        amount = ctx.require_any("amount", "refund_amount", "amount_cents")
+        payload, replayed = ctx.settlement.register_refund(
+            payment_id, serial, amount, actor=ctx.actor)
+        payload["idempotent_replay"] = replayed
+        return 200, payload
+
+    # --------------------------------------------------------- 付款明细
+    def _list_payments(self, ctx):
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            org_id = ctx.org
+        else:
+            org_id = ctx.query.get("org_id")
+        payments = ctx.settlement.list_payments(
+            org_id=org_id, claim_id=ctx.query.get("claim_id"),
+            fund_id=ctx.query.get("fund_id"))
+        return 200, {"payments": payments}
+
+    def _get_payment(self, ctx, payment_id):
+        payload = ctx.settlement.get_payment(payment_id)
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            if payload["org_id"] != ctx.org:
+                raise Forbidden("wrong_org",
+                                "payment detail belongs to another organisation")
+        return 200, payload
+
+    @staticmethod
+    def _settlement_overview(ctx):
+        return 200, ctx.settlement.overview()

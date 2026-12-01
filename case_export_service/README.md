@@ -3,20 +3,25 @@
 纯 Python 3 标准库实现（无第三方依赖）。内容用短字符串模拟；片段一旦离开
 `not_started`，系统只保留哈希形式的**非内容证据**。
 
-服务包含两块互相解耦的业务：
+服务包含三块互相解耦的业务：
 
 1. **定向导出（交接包）**：拥有者授权、经理冻结交接包、接收方取片与回执。
 2. **名额协调与跨机构调换**：经理设置机构名额、登记安置、办理普通转介；
    两家机构都满员时，用「调换单」互换个案，各机构分别核准后一次交割。
    调换只涉及个案编号与安置关系，交接包仍走既有接口。
+3. **资助款报销结算**：经理登记已完成服务（核对当前安置机构）、登记定向
+   资助款；机构提交请款，经理在申请额内核准并可只降不升地核减；经理按
+   请款/资助款编号顺序开付款批次、用全局唯一银行流水号模拟银行回执对账，
+   核减多付按成功入账顺序反向分摊追缴、分次登记退款并恢复资助款余额。
+   全部金额按**整数分**记账，状态持久化、幂等重放、并发可线性化。
 
 ## 角色
 
 | 角色 | 请求头 | 职责 |
 |---|---|---|
 | 案例拥有者 | `X-Actor-Role: owner` | 维护每个字段的当前可外发范围（授权/撤权）；只读审计 |
-| 个案经理 | `X-Actor-Role: manager` | 准备并冻结交接包；设置名额、登记安置、普通转介、结束服务；提交/修订/撤回调换单 |
-| 接收方（机构） | `X-Actor-Role: recipient` + `X-Org-Id: <机构>` | 取片、确认、出具回执；对本机构涉及的调换单作出核准/拒绝 |
+| 个案经理 | `X-Actor-Role: manager` | 准备并冻结交接包；设置名额、登记安置、普通转介、结束服务；提交/修订/撤回调换单；**兼任财务**：登记服务与资助款、核准/核减请款、开付款批次、登记银行回执与退款 |
+| 接收方（机构） | `X-Actor-Role: recipient` + `X-Org-Id: <机构>` | 取片、确认、出具回执；对本机构涉及的调换单作出核准/拒绝；**提交本机构服务的请款，查看本机构请款及其付款、追缴明细** |
 
 ## 核心规则（定向导出）
 
@@ -115,14 +120,172 @@ pending --全体核准--> executed（终态，安置已交割）
    └--紧急转介/结束--> voided（终态，个案被紧急办理）
 ```
 
+## 报销结算（资助款 · 请款 · 批次 · 银行回执 · 追缴）
+
+纯标准库实现，与既有接口共用同一个 `Api` / HTTP 服务；领域逻辑在
+`case_export/settlement.py`，状态持久化到
+`<data-dir>/settlement_state.json`（原子写，重启恢复）。**所有金额都是
+整数分**（如 `10000` = 100.00 元），请求体里的金额字段只接受整数
+（或整数字符串），不使用浮点。银行回执由 HTTP 请求模拟：经理用全局唯一
+银行流水号确认付款明细整笔 `paid` / `failed`。
+
+### 核心规则
+
+- **服务登记**（经理 `POST /services`）：`{service_id, case_id, org_id}`，
+  服务编号全局唯一。登记时核对 `org_id` 确为该个案的**当前安置机构**
+  （复用安置服务），不符返回 `409 placement_mismatch`。登记后服务机构
+  冻结：此后个案转介调走或结束结案，该服务仍由原机构请款。
+- **请款**（机构 `POST /claims`，必须带 `X-Org-Id`）：
+  `{claim_id, service_id, amount}`。服务必须归属调用机构（否则
+  `403 wrong_org`）；每个服务**限请款一次**（换请款编号也不行，
+  `409 service_already_claimed`）；请款编号全局唯一。
+- **核准 / 核减**（经理）：`POST /claims/{id}/approve` 可带
+  `{approved_amount}`（≤ 申请额；不传则全额核准）。核准后只能用
+  `POST /claims/{id}/reduce` 把核准总额**下调**（`{approved_amount}`
+  为新总额，最低 0；上调返回 `409 approved_amount_increase`）。
+  核减不动任何在途付款：待回执款仍占原资助款。
+- **资助款**（经理 `POST /funds`）：`{fund_id, cap_amount, allowed_orgs}`，
+  登记编号、金额上限（分）与可使用机构名单；名单外机构的请款不会使用该款。
+- **付款批次**（经理 `POST /batches`）：`{batch_id, claim_ids}`。
+  1. 所有请款须存在且已核准（整批先校验，失败无副作用）；批次内请款
+     编号不得重复。
+  2. 请款按 `claim_id` 升序逐笔处理；每笔待付额
+     `payable = max(0, approved_amount - net_paid - pending_receipt)`。
+  3. 对该请款的收款机构**适用**的资助款按 `fund_id` 升序，逐笔用尽
+     可用余额分摊；一笔请款可由多笔资助款分担；资金不足的余数留待
+     后续批次（下一批次按当时的待付额继续分摊）。
+  4. 每条分摊立即生成带编号的付款明细 `{batch_id}-D{序号:03d}`，
+     标明 `payment_id / fund_id / claim_id / org_id / amount / status`，
+     并实时占用对应资助款余额。同一批次号重放且业务内容（规范化后的
+     请款编号集合指纹）相同，只返回原批次；内容有变返回
+     `409 idempotency_conflict`。
+- **银行回执**（经理）：`POST /payments/{payment_id}/receipts`
+  `{bank_serial, result: paid|failed}`（`success/confirmed` 等别名归一为
+  `paid`）；也提供银行回调式入口 `POST /bank-receipts`
+  `{bank_serial, payment_id, result}`。流水号全局唯一（付款回执与退款
+  共用一个台账）：
+  - `paid`：明细转实付，并按**成功回执入账顺序**分配单调 `booking_seq`；
+  - `failed`：释放这条待回执占款（资助款可用余额实时恢复）；
+  - 同一流水号同内容重放只记一次并返回 `200`（响应带
+    `idempotent_replay: true`）；同流水号内容有变返回
+    `409 serial_conflict`；已回执明细不能再用新流水号确认
+    （`409 payment_already_receipted`）。
+  - 核减后才到达的成功回执照实记账：先成为最近入账笔，再参与追缴分摊。
+- **核减追缴（向后分摊）**：请款
+  `net_paid = Σ(成功明细金额 − 该明细已确认退款)`，
+  超额 `excess = max(0, net_paid − approved_amount)`（即请款
+  `recoverable_amount` 待追回）。把超额按成功回执的入账顺序
+  **从最近一笔向前**，在各笔成功付款的净余额
+  `(付款额 − 已退额)` 上切分，得到每笔原付款的
+  `current_due_refund`（当前应退额）；`GET /claims/{id}` 的
+  `recovery_schedule` 与每条付款明细都给出该值。
+- **退款登记**（经理）：`POST /payments/{payment_id}/refunds`
+  `{bank_serial, amount}`，按原付款明细分次登记实际到账退款，每次使用
+  独立流水号；金额必须为正整数分且**不超过该明细当前应退额**
+  （否则 `409 refund_exceeds_due`）；只能对 `paid` 明细登记
+  （`409 payment_not_paid`）。退款入账多少，就给原资助款恢复多少
+  可用余额；退款记录与恢复后的余额在同一把锁、同一快照内同时生效、
+  同时可查。流水号幂等规则同回执。
+- **余额派生**（不维护容易不一致的计数器）：
+  `fund.available = cap_amount − Σ(待回执+已付明细金额) + Σ(已确认退款)`；
+  失败明细不计占用。请款四量：`pending_amount`（待回执）、`net_paid`
+  （净实付）、`payable_amount`（待付）、`recoverable_amount`（待追回）。
+- **机构隔离**：`recipient` 角色只能 `POST /claims` 提交本机构服务的
+  请款，并只能 `GET` 本机构的服务 / 请款 / 付款明细（含其中的退款与
+  追缴分摊）；`/funds`、`/batches`、`/settlement/overview` 及全部
+  经理写接口仅 `manager` 可用。
+- **并发**：结算所有公共方法在同一把 `RLock` 内串行，开批、核减、
+  回执、退款任意并发到达，外部结果都等价于某种完整先后顺序；查询在
+  锁内构建，不会看到分摊/退款做了一半的状态。
+
+### 结算接口一览
+
+| 方法 | 路径 | 角色 | 说明 |
+|---|---|---|---|
+| POST | `/services` | manager | 登记已完成服务 `{service_id, case_id, org_id}`，核对当前安置 |
+| GET | `/services` | manager/recipient | 服务列表（机构仅本机构，可 `?org_id=`） |
+| GET | `/services/{service_id}` | manager/recipient | 单个服务（机构越权 403） |
+| POST | `/claims` | recipient | 机构请款 `{claim_id, service_id, amount}`（带 `X-Org-Id`） |
+| GET | `/claims` | manager/recipient | 请款列表（机构强制本机构；经理可 `?org_id=&status=&service_id=`） |
+| GET | `/claims/{claim_id}` | manager/recipient | 请款四量 + 付款明细 + 追缴分摊表 |
+| POST | `/claims/{claim_id}/approve` | manager | 核准 `{approved_amount?}`（≤ 申请额，缺省全额） |
+| POST | `/claims/{claim_id}/reduce` | manager | 核减 `{approved_amount}`（新总额，只降不升，≥0） |
+| POST | `/funds` | manager | 登记资助款 `{fund_id, cap_amount, allowed_orgs[]}` |
+| GET | `/funds` | manager | 资助款余额一览（占用/待回执/已付/已退/可用） |
+| GET | `/funds/{fund_id}` | manager | 单笔资助款及名下全部付款明细 |
+| POST | `/batches` | manager | 开批次 `{batch_id, claim_ids[]}`，返回编号付款明细 |
+| GET | `/batches` | manager | 批次列表 |
+| GET | `/batches/{batch_id}` | manager | 批次结果（含各明细当前状态） |
+| POST | `/payments/{payment_id}/receipts` | manager | 银行回执 `{bank_serial, result}` |
+| POST | `/bank-receipts` | manager | 银行回调式回执 `{bank_serial, payment_id, result}` |
+| POST | `/payments/{payment_id}/refunds` | manager | 登记退款 `{bank_serial, amount}`（≤ 当前应退） |
+| GET | `/payments` | manager/recipient | 付款明细（机构仅本机构；可 `?claim_id=&fund_id=&org_id=`） |
+| GET | `/payments/{payment_id}` | manager/recipient | 单条明细（含退款记录与当前应退） |
+| GET | `/settlement/overview` | manager | 资金/请款/批次总览与计数 |
+
+错误响应沿用既有格式 `{"error": {"code": ..., "message": ...}}`，
+HTTP 状态：`400` 参数/金额非法、`403` 角色或机构越权、`404` 编号不存在、
+`409` 业务冲突（重复、幂等内容冲突、超核准、退款超应退等）。
+
+### 一次完整结算（curl 示例，金额单位：分）
+
+```bash
+B=http://127.0.0.1:8080
+# 每个请求都显式带上角色头（经理兼财务用 X-Actor-Role: manager；
+# 机构用 recipient + X-Org-Id）与 Content-Type。
+# 前置：机构名额与个案当前安置（结算登记服务要核对它）
+curl -X PUT  -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"capacity": 10}' $B/orgs/org-a/capacity
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"case_id":"case-1","org_id":"org-a"}' $B/placements
+# 1) 经理登记已完成服务；2) 机构请款 10000；3) 经理全额核准
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"service_id":"svc-1","case_id":"case-1","org_id":"org-a"}' $B/services
+curl -X POST -H "X-Actor-Role: recipient" -H "X-Org-Id: org-a" \
+     -H "Content-Type: application/json" \
+     -d '{"claim_id":"clm-1","service_id":"svc-1","amount":10000}' $B/claims
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"approved_amount":10000}' $B/claims/clm-1/approve
+# 4) 两笔定向款（名单都含 org-a）：4000 + 6000
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"fund_id":"fund-a","cap_amount":4000,"allowed_orgs":["org-a"]}' $B/funds
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"fund_id":"fund-b","cap_amount":6000,"allowed_orgs":["org-a"]}' $B/funds
+# 5) 开批：clm-1 拆成 b1-D001=fund-a 4000、b1-D002=fund-b 6000（待回执）
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"batch_id":"b1","claim_ids":["clm-1"]}' $B/batches
+# 6) 银行回执：两笔先后成功（流水号全局唯一；顺序决定追缴分摊次序）
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"bank_serial":"BNK-1","result":"paid"}' $B/payments/b1-D001/receipts
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"bank_serial":"BNK-2","result":"paid"}' $B/payments/b1-D002/receipts
+# 7) 核减到 3000：超额 7000 从最近一笔 D002 向前分摊 -> D002 应退 6000、D001 应退 1000
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"approved_amount":3000}' $B/claims/clm-1/reduce
+curl -H "X-Actor-Role: manager" $B/claims/clm-1   # 看四量与 recovery_schedule
+# 8) 分次登记退款（独立流水号，不超过当前应退）；余额自动恢复原资助款
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"bank_serial":"RF-1","amount":3000}' $B/payments/b1-D002/refunds
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"bank_serial":"RF-2","amount":3000}' $B/payments/b1-D002/refunds
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" -d '{"bank_serial":"RF-3","amount":1000}' $B/payments/b1-D001/refunds
+# 9) 对账查询：批次结果 / 资金可用 / 请款四量；机构侧只见本机构
+curl -H "X-Actor-Role: manager" $B/batches/b1
+curl -H "X-Actor-Role: manager" $B/funds
+curl -H "X-Actor-Role: recipient" -H "X-Org-Id: org-a" $B/claims
+```
+
+> 想直接跑通上面的 curl 剧本，可先在临时目录启动
+> `python3 -m case_export.server --port 8080 --data-dir /tmp/ce-demo`
+> （示例里的编号 `b1-D001/b1-D002` 由确定性的编号升序分摊产生）；
+> `tests/test_settlement.py` 中的 `SettlementHttpSmokeTest` 用真实
+> socket 覆盖同一链路与重启恢复。
+
 ## 运行
 
 ```bash
-# 测试（16 个导出交错场景 + 27 个调换/冲突/并发/持久化场景 + 真实 socket 冒烟）
+# 全部测试：导出交错场景 + 调换/冲突/并发/持久化 + 报销结算 18 个场景
+# （分摊顺序、回执对账、核减反向追缴、分次退款、幂等、机构隔离、
+#   并发线性化、重启恢复、真实 socket 冒烟），共 61 个用例
 cd case_export_service
 python3 -m unittest discover -s tests -v
 
-# 启动 HTTP 服务（调换/安置状态持久化到 ./case-export-data，重启后恢复）
+# 只跑结算测试
+python3 -m unittest tests.test_settlement -v
+
+# 启动 HTTP 服务（状态持久化到 ./case-export-data：
+#   placement_state.json 安置/调换 + settlement_state.json 报销结算，重启后恢复）
 python3 -m case_export.server --port 8080
 # 自定义持久化目录 / 纯内存运行：
 python3 -m case_export.server --port 8080 --data-dir /var/lib/case-export

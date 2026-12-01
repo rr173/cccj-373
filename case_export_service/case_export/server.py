@@ -3,8 +3,9 @@
 用法：
     python3 -m case_export.server [--port 8080] [--data-dir ./case-export-data]
 
-调换与安置状态持久化在 <data-dir>/placement_state.json（每次变更原子写入），
-服务重启后自动恢复；--data-dir 传空字符串则退回纯内存模式。
+调换/安置状态持久化在 <data-dir>/placement_state.json，报销结算状态
+持久化在 <data-dir>/settlement_state.json（均为临时文件 + os.replace
+原子写入），服务重启后自动恢复；--data-dir 传空字符串则退回纯内存模式。
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from .api import Api
 from .placement import PlacementService
+from .settlement import SettlementService
 
 
 def make_handler(api: Api):
@@ -69,11 +71,13 @@ def main():
                              "（默认 ./case-export-data；传空字符串则纯内存运行）")
     args = parser.parse_args()
     data_dir = args.data_dir or None
-    api = Api(placement_service=PlacementService(data_dir=data_dir))
+    placement = PlacementService(data_dir=data_dir)
+    settlement = SettlementService(placement=placement, data_dir=data_dir)
+    api = Api(placement_service=placement, settlement_service=settlement)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(api))
     where = data_dir or "(in-memory)"
     print(f"case-export-service listening on 127.0.0.1:{args.port} "
-          f"(placement state: {where})")
+          f"(state dir: {where}; placement_state.json + settlement_state.json)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

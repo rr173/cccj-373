@@ -192,6 +192,7 @@ class PlacementService:
     def __init__(self, data_dir: str = None, now_fn=None):
         self._lock = threading.RLock()
         self._now_fn = now_fn or _utcnow
+        self.data_dir = data_dir
         self.capacities: dict[str, dict] = {}      # org_id -> {capacity, updated_at}
         self.placements: dict[str, Placement] = {}  # case_id -> Placement
         self.swaps: dict[str, SwapOrder] = {}       # swap_id -> SwapOrder
