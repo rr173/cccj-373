@@ -1,7 +1,10 @@
 """http.server 适配器：把 Api 暴露成真正的 HTTP 服务。
 
 用法：
-    python3 -m case_export.server [--port 8080]
+    python3 -m case_export.server [--port 8080] [--data-dir ./case-export-data]
+
+调换与安置状态持久化在 <data-dir>/placement_state.json（每次变更原子写入），
+服务重启后自动恢复；--data-dir 传空字符串则退回纯内存模式。
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
 from .api import Api
+from .placement import PlacementService
 
 
 def make_handler(api: Api):
@@ -45,6 +49,9 @@ def make_handler(api: Api):
         def do_POST(self):
             self._dispatch("POST")
 
+        def do_PUT(self):
+            self._dispatch("PUT")
+
         def do_DELETE(self):
             self._dispatch("DELETE")
 
@@ -57,9 +64,16 @@ def make_handler(api: Api):
 def main():
     parser = argparse.ArgumentParser(description="case export service")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--data-dir", default="./case-export-data",
+                        help="调换/安置状态的持久化目录"
+                             "（默认 ./case-export-data；传空字符串则纯内存运行）")
     args = parser.parse_args()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(Api()))
-    print(f"case-export-service listening on 127.0.0.1:{args.port}")
+    data_dir = args.data_dir or None
+    api = Api(placement_service=PlacementService(data_dir=data_dir))
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(api))
+    where = data_dir or "(in-memory)"
+    print(f"case-export-service listening on 127.0.0.1:{args.port} "
+          f"(placement state: {where})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

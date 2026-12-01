@@ -18,6 +18,7 @@ from .domain import (
     Forbidden,
     responsibility_payload,
 )
+from .placement import PlacementService
 
 ROLE_OWNER = "owner"
 ROLE_MANAGER = "manager"
@@ -33,8 +34,9 @@ class ApiError(Exception):
 
 
 class _Ctx:
-    def __init__(self, service, body, role, actor, org, query):
+    def __init__(self, service, placement, body, role, actor, org, query):
         self.service = service
+        self.placement = placement
         self.body = body or {}
         self.role = role
         self.actor = actor
@@ -53,8 +55,10 @@ def _pattern(path: str) -> "re.Pattern":
 
 
 class Api:
-    def __init__(self, service: ExportService = None):
+    def __init__(self, service: ExportService = None,
+                 placement_service: PlacementService = None):
         self.service = service or ExportService()
+        self.placement = placement_service or PlacementService()
         self._routes: list = []
         self._register_routes()
 
@@ -68,6 +72,7 @@ class Api:
         try:
             ctx = _Ctx(
                 service=self.service,
+                placement=self.placement,
                 body=body,
                 role=headers.get("x-actor-role"),
                 actor=headers.get("x-actor-id", ""),
@@ -118,6 +123,31 @@ class Api:
                        {ROLE_RECIPIENT}, self._not_received)
         self._register("POST", "/responsibilities/{responsibility_id}/ack-deletion",
                        {ROLE_RECIPIENT}, self._ack_deletion)
+        # 个案经理：名额上限、安置登记、普通转介、结束服务
+        self._register("PUT", "/orgs/{org_id}/capacity", {ROLE_MANAGER}, self._set_capacity)
+        self._register("POST", "/placements", {ROLE_MANAGER}, self._create_placement)
+        self._register("POST", "/transfers", {ROLE_MANAGER}, self._transfer)
+        self._register("DELETE", "/placements/{case_id}", {ROLE_MANAGER}, self._end_service)
+        # 个案经理：调换单的提交、修订、撤回
+        self._register("POST", "/swaps", {ROLE_MANAGER}, self._create_swap)
+        self._register("POST", "/swaps/{swap_id}/revise", {ROLE_MANAGER}, self._revise_swap)
+        self._register("POST", "/swaps/{swap_id}/withdraw", {ROLE_MANAGER}, self._withdraw_swap)
+        # 机构（接收方角色）：对本机构涉及的调换单作出决定
+        self._register("POST", "/swaps/{swap_id}/decisions",
+                       {ROLE_RECIPIENT}, self._decide_swap)
+        # 只读视图：安置、名额占用与有效预留、调换单结果
+        self._register("GET", "/orgs",
+                       {ROLE_OWNER, ROLE_MANAGER}, self._list_orgs)
+        self._register("GET", "/orgs/{org_id}/capacity",
+                       {ROLE_OWNER, ROLE_MANAGER, ROLE_RECIPIENT}, self._get_capacity)
+        self._register("GET", "/placements",
+                       {ROLE_OWNER, ROLE_MANAGER, ROLE_RECIPIENT}, self._list_placements)
+        self._register("GET", "/placements/{case_id}",
+                       {ROLE_OWNER, ROLE_MANAGER, ROLE_RECIPIENT}, self._get_placement)
+        self._register("GET", "/swaps",
+                       {ROLE_OWNER, ROLE_MANAGER, ROLE_RECIPIENT}, self._list_swaps)
+        self._register("GET", "/swaps/{swap_id}",
+                       {ROLE_OWNER, ROLE_MANAGER, ROLE_RECIPIENT}, self._get_swap)
 
     # --------------------------------------------------------- 工具
     @staticmethod
@@ -215,3 +245,90 @@ class Api:
         self._require_org(ctx)
         r = ctx.service.ack_deletion(responsibility_id, ctx.org)
         return 200, responsibility_payload(r)
+
+    # --------------------------------------------------------- 名额与安置
+    @staticmethod
+    def _set_capacity(ctx, org_id):
+        (capacity,) = ctx.require("capacity")
+        return 200, ctx.placement.set_capacity(org_id, capacity, actor=ctx.actor)
+
+    @staticmethod
+    def _list_orgs(ctx):
+        return 200, {"orgs": ctx.placement.list_org_capacities()}
+
+    def _get_capacity(self, ctx, org_id):
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            if ctx.org != org_id:
+                raise Forbidden("wrong_org",
+                                "recipients may only view their own organisation")
+        return 200, ctx.placement.get_org_capacity(org_id)
+
+    @staticmethod
+    def _create_placement(ctx):
+        case_id, org_id = ctx.require("case_id", "org_id")
+        return 201, ctx.placement.register_placement(case_id, org_id, actor=ctx.actor)
+
+    def _list_placements(self, ctx):
+        org_id = ctx.query.get("org_id")
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            org_id = ctx.org  # 接收方只能看本机构的安置
+        placements = ctx.placement.list_placements(
+            org_id=org_id, case_id=ctx.query.get("case_id"))
+        return 200, {"placements": placements}
+
+    def _get_placement(self, ctx, case_id):
+        payload = ctx.placement.get_placement(case_id)
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            if payload["org_id"] != ctx.org:
+                raise Forbidden("wrong_org",
+                                "placement belongs to another organisation")
+        return 200, payload
+
+    @staticmethod
+    def _transfer(ctx):
+        case_id, to_org_id = ctx.require("case_id", "to_org_id")
+        return 200, ctx.placement.transfer(case_id, to_org_id, actor=ctx.actor)
+
+    @staticmethod
+    def _end_service(ctx, case_id):
+        return 200, ctx.placement.end_service(case_id, actor=ctx.actor)
+
+    # --------------------------------------------------------- 调换单
+    @staticmethod
+    def _create_swap(ctx):
+        swap_id, deadline, items = ctx.require("swap_id", "deadline", "items")
+        return 201, ctx.placement.create_swap(swap_id, deadline, items,
+                                              actor=ctx.actor)
+
+    @staticmethod
+    def _revise_swap(ctx, swap_id):
+        version, deadline, items = ctx.require("version", "deadline", "items")
+        return 200, ctx.placement.revise_swap(swap_id, version, deadline, items,
+                                              actor=ctx.actor)
+
+    @staticmethod
+    def _withdraw_swap(ctx, swap_id):
+        (version,) = ctx.require("version")
+        return 200, ctx.placement.withdraw_swap(swap_id, version, actor=ctx.actor)
+
+    def _decide_swap(self, ctx, swap_id):
+        self._require_org(ctx)
+        version, decision = ctx.require("version", "decision")
+        return 200, ctx.placement.decide(swap_id, ctx.org, version, decision)
+
+    def _list_swaps(self, ctx):
+        status = ctx.query.get("status")
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            return 200, {"swaps": ctx.placement.list_swaps_for_org(ctx.org,
+                                                                   status=status)}
+        return 200, {"swaps": ctx.placement.list_swaps(status=status)}
+
+    def _get_swap(self, ctx, swap_id):
+        if ctx.role == ROLE_RECIPIENT:
+            self._require_org(ctx)
+            return 200, ctx.placement.get_swap_for_org(swap_id, ctx.org)
+        return 200, ctx.placement.get_swap(swap_id)
