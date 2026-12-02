@@ -3,7 +3,7 @@
 纯 Python 3 标准库实现（无第三方依赖）。内容用短字符串模拟；片段一旦离开
 `not_started`，系统只保留哈希形式的**非内容证据**。
 
-服务包含三块互相解耦的业务：
+服务包含四块互相解耦的业务：
 
 1. **定向导出（交接包）**：拥有者授权、经理冻结交接包、接收方取片与回执。
 2. **名额协调与跨机构调换**：经理设置机构名额、登记安置、办理普通转介；
@@ -14,13 +14,20 @@
    请款/资助款编号顺序开付款批次、用全局唯一银行流水号模拟银行回执对账，
    核减多付按成功入账顺序反向分摊追缴、分次登记退款并恢复资助款余额。
    全部金额按**整数分**记账，状态持久化、幂等重放、并发可线性化。
+4. **个案身份纠错（重复档案合并 / 误并拆回）**：同一位服务对象被登记成
+   两个编号时，经理按合并编号合并两个当前主编号、指定保留主编号与合并后
+   唯一保留的安置机构；所有旧编号此后在安置查询/变更、调换申请/修订、
+   服务登记中自动指向同一档案。发现误并可按合并编号拆回：链式合并须先拆
+   外层；合并前的服务各归原边，合并期间新服务逐条指定归属；拆回时分别
+   指定两边安置并按当前名额核对。合并与拆回都会作废涉及受影响编号的待批
+   调换单；纠错记录持久化，重启后可查询、可继续纠错。
 
 ## 角色
 
 | 角色 | 请求头 | 职责 |
 |---|---|---|
 | 案例拥有者 | `X-Actor-Role: owner` | 维护每个字段的当前可外发范围（授权/撤权）；只读审计 |
-| 个案经理 | `X-Actor-Role: manager` | 准备并冻结交接包；设置名额、登记安置、普通转介、结束服务；提交/修订/撤回调换单；**兼任财务**：登记服务与资助款、核准/核减请款、开付款批次、登记银行回执与退款 |
+| 个案经理 | `X-Actor-Role: manager` | 准备并冻结交接包；设置名额、登记安置、普通转介、结束服务；提交/修订/撤回调换单；**个案身份纠错**（合并重复档案、按合并编号拆回、分配合并期间服务、查询合并档案）；**兼任财务**：登记服务与资助款、核准/核减请款、开付款批次、登记银行回执与退款 |
 | 接收方（机构） | `X-Actor-Role: recipient` + `X-Org-Id: <机构>` | 取片、确认、出具回执；对本机构涉及的调换单作出核准/拒绝；**提交本机构服务的请款，查看本机构请款及其付款、追缴明细** |
 
 ## 核心规则（定向导出）
@@ -118,6 +125,141 @@ pending --全体核准--> executed（终态，安置已交割）
    |--经理撤回-------> withdrawn（终态）
    |--到达截止时刻---> expired（终态）
    └--紧急转介/结束--> voided（终态，个案被紧急办理）
+```
+
+## 核心规则（个案身份纠错）
+
+同一位服务对象有时被登记成两个个案：重复占用名额，已完成服务散在不同
+编号下。纠错由独立的身份层（`case_export/correction.py`）实现，与安置/
+结算共用同一把领域锁，状态持久化到
+`<data-dir>/case_corrections_state.json`。
+
+### 合并（`POST /corrections/merges`）
+
+- 请求体：`{merge_id, case_id_a, case_id_b, kept_master, retained_org_id?}`。
+  `merge_id` 是**合并编号**（全局唯一）；`case_id_a/case_id_b` 是两个要
+  合并的**当前主编号**（必须是安置/服务/调换记录中出现过、且未被其他
+  active 合并收编的编号；传旧编号返回 `409 not_current_master` 并给出
+  当前主编号）；`kept_master` 必须是二者之一，指定合并后保留哪个作为
+  主编号（合并档案的根编号）。
+- `retained_org_id` 必须从两边**原有安置机构**（两个主编号在合并时刻的
+  当前安置机构）中选定：两边在不同机构时必传且必须是候选之一
+  （`409 retained_org_required` / `retained_org_invalid`，错误 details
+  带 `candidate_orgs`）；只有一个候选时可省略（自动取该机构）；两边都
+  没有安置时不传或传 `null`，合并后也没有安置（硬传机构返回
+  `retained_org_invalid`）。
+- 合并生效后：两个档案的全部编号（主编号与各自旧编号）都解析到
+  `kept_master`；安置收敛为 `kept_master @ retained_org` 唯一一处
+  （重复占用的名额随即释放）；合并时刻两边已有的服务编号分别快照到
+  `sides[].pre_merge_service_ids`，拆回时自动各归原边。
+- **旧编号全程识别**：`GET /placements/{旧号}`、`GET /placements?case_id=`、
+  `POST /placements`（对已归并档案重复登记）、`POST /transfers`、
+  `DELETE /placements/{旧号}`、调换提交/修订/交割、`POST /services`
+  登记核对，都先经身份解析到当前主编号。调换条目保留经理提交的原始
+  `case_id` 留痕，并额外返回 `canonical_case_id`。
+- **同案两号同单拒绝**：同一张调换单（含修订新版）里两个条目解析到同一
+  主编号时，无论用的是主号还是旧号，都按重复个案拒绝
+  `400 duplicate_case`（与单内编号重复同码）。
+- 合并会**作废涉及任一受影响编号的待批调换单**（`outcome_reason=
+  case_identity_merge`）并解除其全部预留；`executed/rejected/withdrawn/
+  expired` 等已结束调换记录原样保留（条目、决定、历史不改写）。
+- 合并校验失败（编号不存在/不是主编号/保留机构非法/编号相同等）不产生
+  任何变更；所有校验通过后在同一把锁、同一临界区内完成身份索引、安置、
+  调发作废与三个状态文件的落盘。
+
+### 拆回（`POST /corrections/merges/{merge_id}/split`）
+
+- 请求体：
+  ```json
+  {
+    "assignments": [{"service_id": "svc-9", "side": "case-1"}],
+    "placements": {
+      "case-1": {"keep": true, "org_id": "org-a"},
+      "case-2": {"keep": false}
+    }
+  }
+  ```
+  - `assignments` 必须**恰好**覆盖该合并"合并后新归入该组"的全部服务
+    （`GET /corrections/merges/{id}` 的 `pending_service_ids` /
+    `pending_services`）。`side` 可填该边主编号（如 `case-1`）或边键
+    `"a"/"b"`（对应提交顺序 `case_id_a/case_id_b`）。缺项
+    （`409 assignment_mismatch`，details.`missing_service_ids`）、
+    多填（details.`extra_service_ids`）、重复指定（`400
+    assignment_duplicate`）、非法边（`400 bad_assignment_side`）一律
+    拒绝；任何分配校验失败都不拆回。
+  - `placements` 必须为两边各给一条规格：`keep` 为布尔；`keep:true` 时
+    必须给已登记名额的 `org_id`（否则 `400 bad_split_placement` /
+    `404 unknown_org`），`keep:false` 表示该边拆回后不保留安置。
+  - 名额按**拆回后的占用 + 作废受影响单后其余有效预留**核对：把两边
+    规格的新增安置（同机构两边累加）与其他仍有效待批单的净增预留
+    一起和机构上限比较，超限返回 `409 capacity_exceeded`（details 带
+    `capacity/occupancy_after/reserved_after`），整次拆回无副作用。
+- **链式合并的拆回顺序**：若该合并的结果后来又参与了其他 active 合并，
+  拆回内层会被拒绝 `409 merge_covered`，details 给出
+  `blocking_merge_ids` 与应先拆的最外层 `split_first_merge_id`；必须
+  按合并树从外到内逐层拆回。拆回后重建身份索引，恢复当时两边的主编号
+  及其各自旧编号（仍生效的更内层合并关系保持不变）。
+- 拆回同样作废涉及任一受影响编号的待批调换单
+  （`outcome_reason=case_identity_split`，单号记入
+  `split_voided_swap_ids`）；已结束记录原样保留。
+- 服务/请款/付款的**原记录不改写**：`services.case_id` 始终是登记时
+  使用的个案号，`services.org_id` 是登记时冻结的服务机构，请款归属、
+  付款明细与银行流水照旧按原记录查询，机构可见范围不变；经理在拆回时
+  作出的服务边归属决定保存在合并记录的 `assignments` 与历史中。
+
+### 经理查询（仅 `manager`；其他角色一律 `403`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/corrections/merges` | 合并 `{merge_id, case_id_a, case_id_b, kept_master, retained_org_id?}` → 合并档案 |
+| `GET` | `/corrections/merges` | 全部合并记录（含 `status`、`splittable`、`blocking_merge_ids`、`pending_service_ids`） |
+| `GET` | `/corrections/merges/{merge_id}` | 合并详情：两边快照（主编号/包含编号/合并时机构/合并前服务）、待分配服务明细、拆回分配与安置规格、作废单号、历史 |
+| `POST` | `/corrections/merges/{merge_id}/split` | 拆回 `{assignments[], placements{<边主编号或a/b>: {keep, org_id?}}}` |
+| `GET` | `/cases/{case_id}` | 档案视图：任意编号 → `master_id`、`numbers`（档案包含的全部编号）、`current_placement`、名下已完成服务（含 `claim_id`）、相关合并链 |
+
+并发上，纠错与普通转介、调换决定、服务登记共用同一把 `RLock` 串行，
+任意并发交错的外部结果都对应某种完整先后顺序；查询在锁内构建，不会
+看到合并/拆回做了一半的状态。重启后从
+`case_corrections_state.json` 重建合并记录与编号索引，可继续查询和
+拆回（见 `tests/test_correction.py` 的真实 socket 两次重启冒烟）。
+
+### 一次完整纠错（curl 示例）
+
+```bash
+B=http://127.0.0.1:8080
+# 前置：两家机构名额、两个重复个案各自安置、各自已有服务
+curl -X PUT  -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"capacity": 5}' $B/orgs/org-a/capacity
+curl -X PUT  -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"capacity": 5}' $B/orgs/org-b/capacity
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"case_id":"case-1","org_id":"org-a"}' $B/placements
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"case_id":"case-2","org_id":"org-b"}' $B/placements
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"service_id":"svc-1","case_id":"case-1","org_id":"org-a"}' $B/services
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"service_id":"svc-2","case_id":"case-2","org_id":"org-b"}' $B/services
+# 1) 合并：mg-1；两个当前主 case-1/case-2；保留 case-1；唯一保留机构 org-a
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"merge_id":"mg-1","case_id_a":"case-1","case_id_b":"case-2",
+          "kept_master":"case-1","retained_org_id":"org-a"}' \
+     $B/corrections/merges
+# 2) 旧编号照样查到同一档案；同案两号进同一张调换单会被 duplicate_case 拒绝
+curl -H "X-Actor-Role: manager" $B/placements/case-2      # -> case_id=case-1@org-a
+curl -H "X-Actor-Role: manager" $B/cases/case-2           # master_id=case-1, numbers=[case-1,case-2]
+# 3) 合并期间用旧号登记了一条新服务 svc-3（机构须是当前合并安置 org-a）
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"service_id":"svc-3","case_id":"case-2","org_id":"org-a"}' $B/services
+curl -H "X-Actor-Role: manager" $B/corrections/merges/mg-1  # pending_service_ids=["svc-3"]
+# 4) 发现误并，按合并编号拆回：svc-3 逐条指定归 case-1 边；
+#    两边分别指定保留安置（case-1@org-a、case-2@org-b）
+curl -X POST -H "X-Actor-Role: manager" -H "Content-Type: application/json" \
+     -d '{"assignments":[{"service_id":"svc-3","side":"case-1"}],
+          "placements":{"case-1":{"keep":true,"org_id":"org-a"},
+                        "case-2":{"keep":true,"org_id":"org-b"}}}' \
+     $B/corrections/merges/mg-1/split
+curl -H "X-Actor-Role: manager" $B/placements/case-2        # -> case-2@org-b 恢复
 ```
 
 ## 报销结算（资助款 · 请款 · 批次 · 银行回执 · 追缴）
@@ -275,17 +417,22 @@ curl -H "X-Actor-Role: recipient" -H "X-Org-Id: org-a" $B/claims
 ## 运行
 
 ```bash
-# 全部测试：导出交错场景 + 调换/冲突/并发/持久化 + 报销结算 18 个场景
-# （分摊顺序、回执对账、核减反向追缴、分次退款、幂等、机构隔离、
-#   并发线性化、重启恢复、真实 socket 冒烟），共 61 个用例
+# 全部测试：导出交错场景 + 调换/冲突/并发/持久化 + 报销结算 + 个案身份纠错
+# （合并归并、旧编号识别、同单重复拒绝、服务分配缺/多/重校验、名额核对、
+#   链式反向拆回、作废待批单、失败原子性、角色隔离、并发线性化、
+#   真实 socket + 两次重启恢复），共 86 个用例
 cd case_export_service
 python3 -m unittest discover -s tests -v
+
+# 只跑身份纠错测试（25 个用例）
+python3 -m unittest tests.test_correction -v
 
 # 只跑结算测试
 python3 -m unittest tests.test_settlement -v
 
 # 启动 HTTP 服务（状态持久化到 ./case-export-data：
-#   placement_state.json 安置/调换 + settlement_state.json 报销结算，重启后恢复）
+#   placement_state.json 安置/调换 + settlement_state.json 报销结算
+#   + case_corrections_state.json 合并/拆回纠错记录，重启后恢复）
 python3 -m case_export.server --port 8080
 # 自定义持久化目录 / 纯内存运行：
 python3 -m case_export.server --port 8080 --data-dir /var/lib/case-export

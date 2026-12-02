@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import threading
 
 from .domain import (
     ExportService,
@@ -20,6 +21,7 @@ from .domain import (
 )
 from .placement import PlacementService
 from .settlement import SettlementService
+from .correction import CaseCorrectionService
 
 ROLE_OWNER = "owner"
 ROLE_MANAGER = "manager"
@@ -35,10 +37,12 @@ class ApiError(Exception):
 
 
 class _Ctx:
-    def __init__(self, service, placement, settlement, body, role, actor, org, query):
+    def __init__(self, service, placement, settlement, correction, body, role,
+                 actor, org, query):
         self.service = service
         self.placement = placement
         self.settlement = settlement
+        self.correction = correction
         self.body = body or {}
         self.role = role
         self.actor = actor
@@ -73,16 +77,42 @@ def _pattern(path: str) -> "re.Pattern":
 class Api:
     def __init__(self, service: ExportService = None,
                  placement_service: PlacementService = None,
-                 settlement_service: SettlementService = None):
+                 settlement_service: SettlementService = None,
+                 correction_service: CaseCorrectionService = None):
         self.service = service or ExportService()
         self.placement = placement_service or PlacementService()
+        # 三个领域服务共用同一把 RLock：身份纠错跨安置/调换与结算，共享锁
+        # 使纠错与普通转介、调换决定、服务登记的并发交错等价于某种完整
+        # 先后顺序（RLock 可重入，服务内部嵌套调用不会死锁）。
+        domain_lock = getattr(self.placement, "_lock", None)
+        if domain_lock is None:
+            domain_lock = threading.RLock()
+            self.placement._lock = domain_lock
         if settlement_service is None:
             # 默认与安置状态共用同一持久化目录；PlacementService 默认纯内存
             # （data_dir=None）时结算同样纯内存，互不影响既有测试。
             settlement_service = SettlementService(
                 placement=self.placement,
-                data_dir=getattr(self.placement, "data_dir", None))
+                data_dir=getattr(self.placement, "data_dir", None),
+                lock=domain_lock)
+        else:
+            settlement_service._lock = domain_lock
         self.settlement = settlement_service
+        if correction_service is None:
+            correction_service = CaseCorrectionService(
+                placement=self.placement,
+                settlement=self.settlement,
+                data_dir=getattr(self.placement, "data_dir", None),
+                lock=domain_lock)
+        else:
+            correction_service._lock = domain_lock
+            correction_service.placement = self.placement
+            correction_service.settlement = self.settlement
+        self.correction = correction_service
+        # 安置/结算在按个案号查找时经身份层识别合并旧编号；服务记录本身的
+        # 登记个案号仍由 settlement 原样保存。
+        self.placement.identity = self.correction
+        self.settlement.identity = self.correction
         self._routes: list = []
         self._register_routes()
 
@@ -98,6 +128,7 @@ class Api:
                 service=self.service,
                 placement=self.placement,
                 settlement=self.settlement,
+                correction=self.correction,
                 body=body,
                 role=headers.get("x-actor-role"),
                 actor=headers.get("x-actor-id", ""),
@@ -121,7 +152,10 @@ class Api:
         except ApiError as e:
             return e.status, {"error": {"code": e.code, "message": e.message}}
         except DomainError as e:
-            return e.status, {"error": {"code": e.code, "message": e.message}}
+            error = {"code": e.code, "message": e.message}
+            if getattr(e, "details", None):
+                error["details"] = e.details
+            return e.status, {"error": error}
 
     # ------------------------------------------------------------- 路由
     def _register_routes(self):
@@ -173,6 +207,22 @@ class Api:
                        {ROLE_OWNER, ROLE_MANAGER, ROLE_RECIPIENT}, self._list_swaps)
         self._register("GET", "/swaps/{swap_id}",
                        {ROLE_OWNER, ROLE_MANAGER, ROLE_RECIPIENT}, self._get_swap)
+
+        # ============================================================
+        # 个案身份纠错：经理合并重复档案 / 按合并编号拆回 / 档案查询。
+        # 合并档案的查询与写操作一律仅 manager 可用；旧编号在上面的
+        # 安置、调换、服务登记接口中已由身份解析自动识别。
+        # ============================================================
+        self._register("POST", "/corrections/merges",
+                       {ROLE_MANAGER}, self._create_merge)
+        self._register("GET", "/corrections/merges",
+                       {ROLE_MANAGER}, self._list_merges)
+        self._register("GET", "/corrections/merges/{merge_id}",
+                       {ROLE_MANAGER}, self._get_merge)
+        self._register("POST", "/corrections/merges/{merge_id}/split",
+                       {ROLE_MANAGER}, self._split_merge)
+        self._register("GET", "/cases/{case_id}",
+                       {ROLE_MANAGER}, self._get_case_archive)
 
         # ============================================================
         # 报销结算：经理（兼财务）登记服务/资助款、核准核减、开批、
@@ -406,6 +456,45 @@ class Api:
             self._require_org(ctx)
             return 200, ctx.placement.get_swap_for_org(swap_id, ctx.org)
         return 200, ctx.placement.get_swap(swap_id)
+
+    # --------------------------------------------------------- 个案身份纠错
+    @staticmethod
+    def _create_merge(ctx):
+        merge_id = ctx.require_any("merge_id", "correction_id", "merge_number")
+        case_a = ctx.require_any("case_id_a", "master_a", "case_a",
+                                 "current_master_a")
+        case_b = ctx.require_any("case_id_b", "master_b", "case_b",
+                                 "current_master_b")
+        kept_master = ctx.require_any("kept_master", "keep_master",
+                                      "kept_case_id", "kept")
+        retained_org = ctx.pick("retained_org_id", "retained_org",
+                                "retained_org_ids", "org_id", default=None)
+        payload = ctx.correction.merge_cases(
+            merge_id, case_a, case_b, kept_master,
+            retained_org_id=retained_org, actor=ctx.actor)
+        return 201, payload
+
+    @staticmethod
+    def _list_merges(ctx):
+        return 200, {"merges": ctx.correction.list_merges()}
+
+    @staticmethod
+    def _get_merge(ctx, merge_id):
+        return 200, ctx.correction.get_merge(merge_id)
+
+    @staticmethod
+    def _split_merge(ctx, merge_id):
+        assignments = ctx.require_any("assignments", "service_assignments",
+                                      "service_allocations")
+        placements_spec = ctx.require_any("placements", "placement_specs",
+                                          "split_placements")
+        payload = ctx.correction.split_merge(
+            merge_id, assignments, placements_spec, actor=ctx.actor)
+        return 200, payload
+
+    @staticmethod
+    def _get_case_archive(ctx, case_id):
+        return 200, ctx.correction.get_case_archive(case_id)
 
     # ============================================================
     # 报销结算

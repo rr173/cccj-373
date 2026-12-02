@@ -58,10 +58,12 @@ def content_hash(content: str) -> str:
 class DomainError(Exception):
     status = 400
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, details: Optional[dict] = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        # 可选的结构化细节（如缺项/多填清单、阻断的合并编号），随错误响应返回
+        self.details = details
 
 
 class NotFound(DomainError):

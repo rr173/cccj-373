@@ -321,10 +321,15 @@ class SettlementService:
     因此"退款入账"与"资助款余额恢复"在同一临界区内同时生效、同时可查。
     """
 
-    def __init__(self, placement=None, data_dir: str = None, now_fn=None):
-        self._lock = threading.RLock()
+    def __init__(self, placement=None, data_dir: str = None, now_fn=None,
+                 lock: threading.RLock = None):
+        # 可注入与安置/纠错共用的领域锁，保证跨服务的纠错并发线性化。
+        self._lock = lock or threading.RLock()
         self._now_fn = now_fn or _utcnow
         self._placement = placement  # 只读使用 placements / get_placement
+        # 身份解析器（由 Api 接线）；服务记录始终保留登记时使用的原始个案号，
+        # 这里仅在需要按档案聚合时使用，登记核对走 placement 的解析。
+        self.identity = None
 
         self.services: dict[str, ServiceRecord] = {}
         self.claims: dict[str, Claim] = {}

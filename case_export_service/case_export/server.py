@@ -3,9 +3,11 @@
 用法：
     python3 -m case_export.server [--port 8080] [--data-dir ./case-export-data]
 
-调换/安置状态持久化在 <data-dir>/placement_state.json，报销结算状态
-持久化在 <data-dir>/settlement_state.json（均为临时文件 + os.replace
-原子写入），服务重启后自动恢复；--data-dir 传空字符串则退回纯内存模式。
+状态持久化（均为临时文件 + os.replace 原子写入，重启后自动恢复）：
+    <data-dir>/placement_state.json          安置/名额/调换
+    <data-dir>/settlement_state.json        报销结算
+    <data-dir>/case_corrections_state.json   个案合并/拆回纠错记录
+--data-dir 传空字符串则退回纯内存模式。
 """
 
 from __future__ import annotations
@@ -77,7 +79,8 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(api))
     where = data_dir or "(in-memory)"
     print(f"case-export-service listening on 127.0.0.1:{args.port} "
-          f"(state dir: {where}; placement_state.json + settlement_state.json)")
+          f"(state dir: {where}; placement_state.json + settlement_state.json "
+          f"+ case_corrections_state.json)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

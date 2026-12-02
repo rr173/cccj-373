@@ -129,8 +129,9 @@ class SwapOrder:
     history: list = dc_field(default_factory=list)
 
 
-def _item_payload(item: SwapItem) -> dict:
+def _item_payload(item: SwapItem, canonical_case_id: str = None) -> dict:
     return {"case_id": item.case_id,
+            "canonical_case_id": canonical_case_id or item.case_id,
             "from_org_id": item.from_org,
             "to_org_id": item.to_org}
 
@@ -189,18 +190,31 @@ class PlacementService:
     外部结果都对应某种完整先后顺序，查询不会看到只交割了一半的调换。
     """
 
-    def __init__(self, data_dir: str = None, now_fn=None):
-        self._lock = threading.RLock()
+    def __init__(self, data_dir: str = None, now_fn=None, lock: threading.RLock = None):
+        # 可注入共享锁：纠错（case_export.correction）跨安置/结算操作时，
+        # 三个领域服务共用同一把 RLock，保证纠错与转介/调换决定/服务登记
+        # 的并发交错等价于某种完整先后顺序。
+        self._lock = lock or threading.RLock()
         self._now_fn = now_fn or _utcnow
         self.data_dir = data_dir
         self.capacities: dict[str, dict] = {}      # org_id -> {capacity, updated_at}
-        self.placements: dict[str, Placement] = {}  # case_id -> Placement
+        self.placements: dict[str, Placement] = {}  # 主编号(case_id) -> Placement
         self.swaps: dict[str, SwapOrder] = {}       # swap_id -> SwapOrder
+        # 个案身份解析器（CaseCorrectionService）：把合并旧编号解析到当前主编号。
+        # 未接线时（直接使用本服务的旧测试）所有编号都解析为自身，行为不变。
+        self.identity = None
         self._path: Optional[str] = None
         if data_dir:
             os.makedirs(data_dir, exist_ok=True)
             self._path = os.path.join(data_dir, STATE_FILE)
             self._load()
+
+    # -------------------------------------------------------------- 身份解析
+    def _resolve_case(self, case_id: str) -> str:
+        """把任意个案编号（含合并旧编号）解析到当前档案主编号。"""
+        if self.identity is not None:
+            return self.identity.resolve(case_id)
+        return case_id
 
     # ------------------------------------------------------------------ 时间
     def _now(self) -> datetime:
@@ -311,12 +325,20 @@ class PlacementService:
             net[item.to_org] = net.get(item.to_org, 0) + 1
         return net
 
-    def _reservations(self, exclude_swap_id: str = None):
+    def _reservations(self, exclude_swap_id: str = None,
+                      exclude_order_ids=frozenset()):
         """有效预留：org -> (合计, 明细)。只预留每张待批单的净增名额；
-        预期净转出（net<=0）在交割前不释放名额，也不计入预留。"""
+        预期净转出（net<=0）在交割前不释放名额，也不计入预留。
+
+        ``exclude_swap_id`` 用于修订时先撤本单旧预留；
+        ``exclude_order_ids`` 用于纠错（合并/拆回）作废相关单之前的名额试算。
+        """
+        excluded = set(exclude_order_ids or ())
+        if exclude_swap_id:
+            excluded.add(exclude_swap_id)
         totals, breakdown = {}, {}
         for order in self.swaps.values():
-            if order.status != PENDING or order.swap_id == exclude_swap_id:
+            if order.status != PENDING or order.swap_id in excluded:
                 continue
             net = self._net_by_org(self._current(order).items)
             for org, n in net.items():
@@ -333,12 +355,31 @@ class PlacementService:
         return totals, breakdown
 
     def _pending_order_of_case(self, case_id: str) -> Optional[SwapOrder]:
+        """找锁定该个案档案（按身份解析后）的待批单；单内条目可能使用旧编号。"""
+        canonical = self._resolve_case(case_id)
         for order in self.swaps.values():
             if order.status != PENDING:
                 continue
-            if any(it.case_id == case_id for it in self._current(order).items):
+            if any(self._resolve_case(it.case_id) == canonical
+                   for it in self._current(order).items):
                 return order
         return None
+
+    def pending_swaps_for_cases(self, case_refs) -> list:
+        """返回待批且涉及给定个案编号集合（经身份解析）的全部调换单。
+
+        纠错合并/拆回用它找出"涉及任一受影响编号"的待批单并统一作废。
+        调用时须持有领域锁（公共方法本身在锁内调用）。
+        """
+        targets = {self._resolve_case(c) for c in case_refs}
+        out = []
+        for order in self.swaps.values():
+            if order.status != PENDING:
+                continue
+            if any(self._resolve_case(it.case_id) in targets
+                   for it in self._current(order).items):
+                out.append(order)
+        return out
 
     @staticmethod
     def _involved_orgs(items) -> set:
@@ -387,23 +428,33 @@ class PlacementService:
             return self.org_capacity_payload(org_id)
 
     def register_placement(self, case_id: str, org_id: str, actor: str = "") -> dict:
-        """登记个案的当前安置。一个个案最多一处；须算入占用与有效预留。"""
+        """登记个案的当前安置。一个个案最多一处；须算入占用与有效预留。
+
+        传入合并旧编号时解析到合并后的当前主编号，安置挂在主编号下。
+        """
         with self._lock:
             self._tick()
             if not isinstance(case_id, str) or not case_id.strip():
                 raise DomainError("bad_case", "case_id must be a non-empty string")
-            case_id = case_id.strip()
+            requested = case_id.strip()
+            case_id = self._resolve_case(requested)
             self._require_org(org_id)
             if case_id in self.placements:
+                existing = self.placements[case_id]
+                hint = (f" (requested id {requested!r} resolves to master {case_id!r})"
+                        if requested != case_id else "")
                 raise Conflict("case_already_placed",
                                f"case {case_id!r} is already placed at "
-                               f"{self.placements[case_id].org_id!r}")
+                               f"{existing.org_id!r}{hint}")
             self._ensure_headroom(org_id, extra=1)
             placement = Placement(case_id=case_id, org_id=org_id,
                                   placed_at=_iso(self._now()))
             self.placements[case_id] = placement
             self._save()
-            return self.placement_payload(placement)
+            payload = self.placement_payload(placement)
+            if requested != case_id:
+                payload["requested_case_id"] = requested
+            return payload
 
     def transfer(self, case_id: str, to_org: str, actor: str = "") -> dict:
         """普通转介：把个案从当前机构转到目标机构。
@@ -413,15 +464,19 @@ class PlacementService:
         """
         with self._lock:
             self._tick()
+            if not isinstance(case_id, str) or not case_id.strip():
+                raise DomainError("bad_case", "case_id must be a non-empty string")
             self._require_org(to_org)
-            placement = self.placements.get(case_id)
+            requested = case_id.strip()
+            canonical = self._resolve_case(requested)
+            placement = self.placements.get(canonical)
             if placement is None:
                 raise NotFound("unknown_case",
                                f"case {case_id!r} has no current placement")
             from_org = placement.org_id
             if to_org == from_org:
-                raise Conflict("same_org", f"case {case_id!r} is already at {to_org!r}")
-            order = self._pending_order_of_case(case_id)
+                raise Conflict("same_org", f"case {canonical!r} is already at {to_org!r}")
+            order = self._pending_order_of_case(canonical)
             # 容量判断：解除本单预留后再看目标机构是否容得下
             self._ensure_headroom(to_org, extra=1,
                                   exclude_swap_id=order.swap_id if order else None)
@@ -435,26 +490,35 @@ class PlacementService:
             payload = self.placement_payload(placement)
             payload["from_org_id"] = from_org
             payload["voided_swap_id"] = voided
+            if requested != canonical:
+                payload["requested_case_id"] = requested
             return payload
 
     def end_service(self, case_id: str, actor: str = "") -> dict:
         """结束服务：移除当前安置（释放名额），并作废涉及该个案的待批单。"""
         with self._lock:
             self._tick()
-            placement = self.placements.get(case_id)
+            if not isinstance(case_id, str) or not case_id.strip():
+                raise DomainError("bad_case", "case_id must be a non-empty string")
+            requested = case_id.strip()
+            canonical = self._resolve_case(requested)
+            placement = self.placements.get(canonical)
             if placement is None:
                 raise NotFound("unknown_case",
                                f"case {case_id!r} has no current placement")
-            order = self._pending_order_of_case(case_id)
+            order = self._pending_order_of_case(canonical)
             voided = None
             if order is not None:
                 self._void(order, reason="case_ended", actor=actor)
                 voided = order.swap_id
             from_org = placement.org_id
-            del self.placements[case_id]
+            del self.placements[canonical]
             self._save()
-            return {"case_id": case_id, "ended": True, "from_org_id": from_org,
-                    "voided_swap_id": voided}
+            result = {"case_id": canonical, "ended": True,
+                      "from_org_id": from_org, "voided_swap_id": voided}
+            if requested != canonical:
+                result["requested_case_id"] = requested
+            return result
 
     # -------------------------------------------------------------- 调换单
     def create_swap(self, swap_id: str, deadline, items, actor: str = "") -> dict:
@@ -589,7 +653,7 @@ class PlacementService:
         """
         if not isinstance(items, list) or not items:
             raise DomainError("empty_swap", "a swap order needs at least one item")
-        parsed, seen = [], set()
+        parsed, seen_canonical, raw_seen = [], set(), set()
         for idx, raw in enumerate(items):
             if not isinstance(raw, dict):
                 raise DomainError("bad_item", f"item {idx} must be an object")
@@ -606,27 +670,38 @@ class PlacementService:
             if from_org == to_org:
                 raise DomainError("same_org",
                                   f"item {idx}: from and to org are both {from_org!r}")
-            if case_id in seen:
+            if case_id in raw_seen:
                 raise DomainError("duplicate_case",
                                   f"case {case_id!r} appears more than once in the order")
-            seen.add(case_id)
+            raw_seen.add(case_id)
+            # 身份纠错：旧编号解析到合并后的主编号；同一个案经不同编号出现在
+            # 同一张单里时按重复个案拒绝。
+            canonical = self._resolve_case(case_id.strip())
+            if canonical in seen_canonical:
+                raise DomainError(
+                    "duplicate_case",
+                    f"case {case_id!r} is the same case as another number in this "
+                    f"order (both resolve to master {canonical!r}); a swap order "
+                    "must not list one case under two ids")
+            seen_canonical.add(canonical)
             self._require_org(from_org)
             self._require_org(to_org)
-            placement = self.placements.get(case_id)
+            placement = self.placements.get(canonical)
             if placement is None:
                 raise Conflict("placement_mismatch",
-                               f"case {case_id!r} has no current placement "
-                               f"(declared at {from_org!r})")
+                               f"case {case_id!r} (master {canonical!r}) has no "
+                               f"current placement (declared at {from_org!r})")
             if placement.org_id != from_org:
                 raise Conflict("placement_mismatch",
-                               f"case {case_id!r} is placed at {placement.org_id!r}, "
-                               f"not {from_org!r}")
-            holder = self._pending_order_of_case(case_id)
+                               f"case {case_id!r} (master {canonical!r}) is placed at "
+                               f"{placement.org_id!r}, not {from_org!r}")
+            holder = self._pending_order_of_case(canonical)
             if holder is not None and holder.swap_id != exclude_swap_id:
                 raise Conflict("case_locked",
-                               f"case {case_id!r} is part of pending swap "
+                               f"case {canonical!r} is part of pending swap "
                                f"{holder.swap_id!r}")
-            parsed.append(SwapItem(case_id=case_id, from_org=from_org, to_org=to_org))
+            parsed.append(SwapItem(case_id=case_id.strip(), from_org=from_org,
+                                   to_org=to_org))
         # 预留可行性：每家机构只预留本组净增名额；算入现有占用与其他单的有效预留
         net = self._net_by_org(parsed)
         reserved, _ = self._reservations(exclude_swap_id=exclude_swap_id)
@@ -648,7 +723,8 @@ class PlacementService:
         current = self._current(order)
         # 防御性核对：正常流程下待批单锁定的个案不可能被挪动
         for item in current.items:
-            placement = self.placements.get(item.case_id)
+            canonical = self._resolve_case(item.case_id)
+            placement = self.placements.get(canonical)
             if placement is None or placement.org_id != item.from_org:
                 order.status = VOIDED
                 order.settled_at = _iso(self._now())
@@ -660,7 +736,8 @@ class PlacementService:
                                f"case {item.case_id!r} is no longer at {item.from_org!r}")
         now = _iso(self._now())
         for item in current.items:
-            placement = self.placements[item.case_id]
+            canonical = self._resolve_case(item.case_id)
+            placement = self.placements[canonical]
             placement.org_id = item.to_org
             placement.placed_at = now
         order.status = EXECUTED
@@ -681,28 +758,54 @@ class PlacementService:
     # ---------------------------------------------------------------- 视图
     def placement_payload(self, placement: Placement) -> dict:
         holder = self._pending_order_of_case(placement.case_id)
-        return {"case_id": placement.case_id,
-                "org_id": placement.org_id,
-                "placed_at": placement.placed_at,
-                "locked_by": holder.swap_id if holder else None}
+        payload = {"case_id": placement.case_id,
+                   "org_id": placement.org_id,
+                   "placed_at": placement.placed_at,
+                   "locked_by": holder.swap_id if holder else None}
+        members = self._identity_members(placement.case_id)
+        if members and len(members) > 1:
+            payload["case_numbers"] = members
+        return payload
+
+    def _identity_members(self, master_id: str) -> Optional[list]:
+        """当前档案包含的全部编号（主编号 + 旧编号）；无身份接线时返回 None。"""
+        if self.identity is None:
+            return None
+        try:
+            members = self.identity.members_of(master_id)
+        except AttributeError:
+            return None
+        return sorted(members)
 
     def get_placement(self, case_id: str) -> dict:
         with self._lock:
             self._tick()
-            placement = self.placements.get(case_id)
+            if not isinstance(case_id, str) or not case_id.strip():
+                raise DomainError("bad_case", "case_id must be a non-empty string")
+            requested = case_id.strip()
+            canonical = self._resolve_case(requested)
+            placement = self.placements.get(canonical)
             if placement is None:
                 raise NotFound("unknown_case",
                                f"case {case_id!r} has no current placement")
-            return self.placement_payload(placement)
+            payload = self.placement_payload(placement)
+            if requested != canonical:
+                payload["requested_case_id"] = requested
+            return payload
 
     def list_placements(self, org_id: str = None, case_id: str = None) -> list:
         with self._lock:
             self._tick()
+            canonical_filter = None
+            if case_id is not None:
+                if not isinstance(case_id, str) or not case_id.strip():
+                    raise DomainError("bad_case", "case_id must be a non-empty string")
+                canonical_filter = self._resolve_case(case_id.strip())
             out = []
             for placement in self.placements.values():
                 if org_id is not None and placement.org_id != org_id:
                     continue
-                if case_id is not None and placement.case_id != case_id:
+                if canonical_filter is not None and placement.case_id != canonical_filter:
                     continue
                 out.append(self.placement_payload(placement))
             return sorted(out, key=lambda p: p["case_id"])
@@ -742,12 +845,14 @@ class PlacementService:
             "created_at": order.created_at,
             "current_version": order.current_version,
             "deadline": current.deadline,
-            "items": [_item_payload(it) for it in current.items],
+            "items": [_item_payload(it, self._resolve_case(it.case_id))
+                      for it in current.items],
             "required_orgs": involved,
             "decisions": dict(order.decisions),
             "awaiting": [org for org in involved if org not in order.decisions],
             "versions": [{"version": v.version, "deadline": v.deadline,
-                          "items": [_item_payload(it) for it in v.items],
+                          "items": [_item_payload(it, self._resolve_case(it.case_id))
+                                    for it in v.items],
                           "created_at": v.created_at, "created_by": v.created_by}
                          for v in order.versions],
             "settled_at": order.settled_at,
@@ -769,7 +874,8 @@ class PlacementService:
             "status": order.status,
             "current_version": order.current_version,
             "deadline": current.deadline,
-            "items": [_item_payload(it) for it in items],
+            "items": [_item_payload(it, self._resolve_case(it.case_id))
+                      for it in items],
             "my_decision": order.decisions.get(org_id),
             "awaiting_my_decision": (order.status == PENDING
                                      and org_id in involved_now
